@@ -14,7 +14,7 @@
 
 package version
 
-var version = "0.67.0-apiiro-8"
+var version = "0.67.0-apiiro-9"
 
 func Full() string {
 	return version
