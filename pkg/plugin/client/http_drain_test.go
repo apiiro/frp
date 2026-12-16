@@ -301,9 +301,11 @@ func TestHTTPProxyCloseRefusesNewTunnels(t *testing.T) {
 	require.NoError(t, err)
 	_, err = io.WriteString(early, connectReq)
 	require.NoError(t, err)
-	withdrawing := &closeOnFirstRead{Conn: server, close: func() { closePromptly(t, p) }}
+	closed := make(chan error, 1)
+	withdrawing := &closeOnFirstRead{Conn: server, close: func() { closed <- p.Close() }}
 	go p.Handle(context.Background(), &ConnectionInfo{Conn: withdrawing, UnderlyingConn: server})
 	requireClosed(t, early, early, promptly)
+	require.NoError(t, <-closed)
 
 	late := connect(t, p)
 	_, err = io.WriteString(late, connectReq)
