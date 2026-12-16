@@ -289,15 +289,36 @@ func TestHTTPProxyCloseRefusesNewTunnels(t *testing.T) {
 	p, err := NewHTTPProxyPlugin(PluginContext{}, &v1.HTTPProxyPluginOptions{})
 	require.NoError(t, err)
 
-	// Handed over before withdrawal, but the request arrives after it.
-	early := connect(t, p)
-	closePromptly(t, p)
+	// Handed over before withdrawal; the plugin is withdrawn while Handle
+	// reads the CONNECT request.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	early, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	defer early.Close()
+	server, err := ln.Accept()
+	require.NoError(t, err)
 	_, err = io.WriteString(early, connectReq)
 	require.NoError(t, err)
+	withdrawing := &closeOnFirstRead{Conn: server, close: func() { closePromptly(t, p) }}
+	go p.Handle(context.Background(), &ConnectionInfo{Conn: withdrawing, UnderlyingConn: server})
 	requireClosed(t, early, early, promptly)
 
 	late := connect(t, p)
 	_, err = io.WriteString(late, connectReq)
 	require.NoError(t, err)
 	requireClosed(t, late, late, promptly)
+}
+
+// closeOnFirstRead runs close before its first Read.
+type closeOnFirstRead struct {
+	net.Conn
+	once  sync.Once
+	close func()
+}
+
+func (c *closeOnFirstRead) Read(b []byte) (int, error) {
+	c.once.Do(c.close)
+	return c.Conn.Read(b)
 }
