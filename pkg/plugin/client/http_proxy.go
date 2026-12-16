@@ -41,27 +41,19 @@ func init() {
 type HTTPProxy struct {
 	opts *v1.HTTPProxyPluginOptions
 
-	l *Listener
-	s *http.Server
+	s *drainingServer
 }
 
 func NewHTTPProxyPlugin(_ PluginContext, options v1.ClientPluginOptions) (Plugin, error) {
 	opts := options.(*v1.HTTPProxyPluginOptions)
-	listener := NewProxyListener()
-
 	hp := &HTTPProxy{
-		l:    listener,
 		opts: opts,
 	}
 
-	hp.s = &http.Server{
+	hp.s = newDrainingServer(&http.Server{
 		Handler:           hp,
 		ReadHeaderTimeout: 60 * time.Second,
-	}
-
-	go func() {
-		_ = hp.s.Serve(listener)
-	}()
+	}, NewProxyListener())
 	return hp, nil
 }
 
@@ -91,12 +83,11 @@ func (hp *HTTPProxy) Handle(_ context.Context, connInfo *ConnectionInfo) {
 		return
 	}
 
-	_ = hp.l.PutConn(sc)
+	hp.s.PutConn(sc)
 }
 
 func (hp *HTTPProxy) Close() error {
 	hp.s.Close()
-	hp.l.Close()
 	return nil
 }
 
