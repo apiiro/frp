@@ -284,13 +284,20 @@ func TestHTTPProxyCloseRefusesNewTunnels(t *testing.T) {
 	upstream, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer upstream.Close()
+	connectReq := "CONNECT " + upstream.Addr().String() + " HTTP/1.1\r\nHost: " + upstream.Addr().String() + "\r\n\r\n"
 
 	p, err := NewHTTPProxyPlugin(PluginContext{}, &v1.HTTPProxyPluginOptions{})
 	require.NoError(t, err)
+
+	// Handed over before withdrawal, but the request arrives after it.
+	early := connect(t, p)
 	closePromptly(t, p)
+	_, err = io.WriteString(early, connectReq)
+	require.NoError(t, err)
+	requireClosed(t, early, early, promptly)
 
 	late := connect(t, p)
-	_, err = io.WriteString(late, "CONNECT "+upstream.Addr().String()+" HTTP/1.1\r\nHost: "+upstream.Addr().String()+"\r\n\r\n")
+	_, err = io.WriteString(late, connectReq)
 	require.NoError(t, err)
 	requireClosed(t, late, late, promptly)
 }

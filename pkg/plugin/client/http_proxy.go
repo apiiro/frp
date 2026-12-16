@@ -79,7 +79,7 @@ func (hp *HTTPProxy) Handle(_ context.Context, connInfo *ConnectionInfo) {
 	if strings.ToUpper(string(firstBytes)) == "CONNECT" {
 		bufRd := bufio.NewReader(sc)
 		request, err := http.ReadRequest(bufRd)
-		if err != nil {
+		if err != nil || hp.s.Closed() {
 			wrapConn.Close()
 			return
 		}
