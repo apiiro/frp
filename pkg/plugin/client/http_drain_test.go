@@ -256,14 +256,21 @@ func TestHTTPPluginRepeatedClose(t *testing.T) {
 			p := tc.run(t, newGate())
 
 			var wg sync.WaitGroup
+			errs := make(chan error, 4)
+			start := time.Now()
 			for range 4 {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					closePromptly(t, p)
+					errs <- p.Close()
 				}()
 			}
 			wg.Wait()
+			require.Less(t, time.Since(start), promptly, "concurrent Close calls should return at once")
+			close(errs)
+			for err := range errs {
+				require.NoError(t, err)
+			}
 			closePromptly(t, p)
 
 			late := connect(t, p)
@@ -271,4 +278,19 @@ func TestHTTPPluginRepeatedClose(t *testing.T) {
 			requireClosed(t, late, late, promptly)
 		})
 	}
+}
+
+func TestHTTPProxyCloseRefusesNewTunnels(t *testing.T) {
+	upstream, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer upstream.Close()
+
+	p, err := NewHTTPProxyPlugin(PluginContext{}, &v1.HTTPProxyPluginOptions{})
+	require.NoError(t, err)
+	closePromptly(t, p)
+
+	late := connect(t, p)
+	_, err = io.WriteString(late, "CONNECT "+upstream.Addr().String()+" HTTP/1.1\r\nHost: "+upstream.Addr().String()+"\r\n\r\n")
+	require.NoError(t, err)
+	requireClosed(t, late, late, promptly)
 }

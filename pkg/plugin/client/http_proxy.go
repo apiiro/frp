@@ -63,6 +63,10 @@ func (hp *HTTPProxy) Name() string {
 
 func (hp *HTTPProxy) Handle(_ context.Context, connInfo *ConnectionInfo) {
 	wrapConn := netpkg.WrapReadWriteCloserToConn(connInfo.Conn, connInfo.UnderlyingConn)
+	if hp.s.Closed() {
+		wrapConn.Close()
+		return
+	}
 
 	sc, rd := libnet.NewSharedConn(wrapConn)
 	firstBytes := make([]byte, 7)

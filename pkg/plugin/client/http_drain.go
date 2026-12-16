@@ -21,6 +21,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -38,6 +39,7 @@ type drainingServer struct {
 	l       *Listener
 	timeout time.Duration
 	once    sync.Once
+	closed  atomic.Bool
 }
 
 func newDrainingServer(s *http.Server, l *Listener) *drainingServer {
@@ -55,11 +57,17 @@ func (d *drainingServer) PutConn(conn net.Conn) {
 	}
 }
 
+// Closed reports whether the plugin has been withdrawn.
+func (d *drainingServer) Closed() bool {
+	return d.closed.Load()
+}
+
 // Close returns at once. It stops new connections and new requests on
 // kept-alive connections, then lets running requests finish for up to
 // httpDrainTimeout before closing what is left.
 func (d *drainingServer) Close() {
 	d.once.Do(func() {
+		d.closed.Store(true)
 		d.l.Close()
 		d.s.SetKeepAlivesEnabled(false)
 		go func() {
