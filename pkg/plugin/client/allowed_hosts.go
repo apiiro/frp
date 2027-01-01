@@ -18,6 +18,7 @@ package client
 
 import (
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/fatedier/frp/pkg/util/log"
@@ -26,14 +27,19 @@ import (
 // refusedHostHeader tells a refusal by the plugin from a 403 by the host.
 const refusedHostHeader = "X-Frp-Refused-Host"
 
+// plainHost matches names and IPv4 addresses, which Go connects to as they are written. Others can look like a name on the
+// list and lead elsewhere: "::1%a.x" ends like "*.x" but is an address, and ToLower makes ASCII of some other letters.
+var plainHost = regexp.MustCompile(`^[0-9A-Za-z._-]+$`)
+
 func hostAllowed(allowed []string, host string) bool {
 	if allowed == nil {
 		return true
 	}
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
-	if host == "" {
+	host = strings.TrimSuffix(host, ".")
+	if !plainHost.MatchString(host) {
 		return false
 	}
+	host = strings.ToLower(host)
 	for _, pattern := range allowed {
 		domain, wildcard := strings.CutPrefix(strings.ToLower(pattern), "*.")
 		if host == domain || wildcard && strings.HasSuffix(host, "."+domain) {

@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -40,6 +41,8 @@ func TestHostAllowed(t *testing.T) {
 		"wild.test": true, "sub.wild.test": true, "a.sub.WILD.test": true,
 		"sub.exact.test": false, "notwild.test": false, "exact.test.other.test": false, "other.test": false,
 		"127.0.0.1": false, "::1": false, "": false, ".": false,
+		// These look like names on the list, but Go connects to another name, and to the IP address.
+		"w\u0130ld.test": false, "::ffff:10.0.0.1%a.wild.test": false, "::1%wild.test": false,
 	} {
 		require.Equal(t, allowed, hostAllowed(list, host), "%q", host)
 	}
@@ -88,8 +91,10 @@ func exchange(t *testing.T, conn net.Conn, br *bufio.Reader, method string, part
 }
 
 func TestAllowedHosts(t *testing.T) {
-	// Both names lead to the same server, so a request that gets past the list succeeds.
-	const listed, unlisted = "127.0.0.1", "localhost"
+	// All these lead to the same server, so a request that gets past the list succeeds. The last one is an IP address with
+	// a zone that ends like a listed name.
+	const listed = "127.0.0.1"
+	allUnlisted := []string{"localhost", "[::ffff:127.0.0.1%25a.wild.test]"}
 
 	for name, start := range map[string]func(t *testing.T, allowed []string, origin http.Handler) (Plugin, string){
 		"http_proxy": func(t *testing.T, allowed []string, origin http.Handler) (Plugin, string) {
@@ -117,7 +122,7 @@ func TestAllowedHosts(t *testing.T) {
 				hits.Add(1)
 				_, _ = io.WriteString(rw, "origin")
 			})
-			p, addr := start(t, []string{listed}, origin)
+			p, addr := start(t, []string{listed, "*.wild.test"}, origin)
 			_, port, err := net.SplitHostPort(addr)
 			require.NoError(t, err)
 			get := func(host, hostHeader string) string {
@@ -137,9 +142,11 @@ func TestAllowedHosts(t *testing.T) {
 				require.Equal(t, http.StatusOK, resp.StatusCode)
 				require.Equal(t, "origin", body)
 				before := hits.Load()
-				// on the same connection, with a Host header that names the listed host
-				resp, _ = exchange(t, conn, br, http.MethodGet, get(unlisted, listed))
-				requireRefused(t, resp, before)
+				for _, unlisted := range allUnlisted {
+					// on the same connection, with a Host header that names the listed host
+					resp, _ = exchange(t, conn, br, http.MethodGet, get(unlisted, listed))
+					requireRefused(t, resp, before)
+				}
 			})
 			t.Run("request without a host in its URL", func(t *testing.T) {
 				conn := connect(t, p)
@@ -150,7 +157,7 @@ func TestAllowedHosts(t *testing.T) {
 				// A CONNECT that arrives in two reads takes another path through the plugin.
 				for form, split := range map[string]int{"CONNECT": 0, "CONNECT in two reads": 3} {
 					connectTo := func(host string) []string {
-						req := "CONNECT " + host + ":" + port + " HTTP/1.1\r\nHost: " + host + ":" + port + "\r\n\r\n"
+						req := "CONNECT " + host + ":" + port + " HTTP/1.1\r\nHost: " + listed + ":" + port + "\r\n\r\n"
 						if split == 0 {
 							return []string{req}
 						}
@@ -164,10 +171,12 @@ func TestAllowedHosts(t *testing.T) {
 						_, body := exchange(t, conn, br, http.MethodGet, "GET / HTTP/1.1\r\nHost: origin\r\n\r\n")
 						require.Equal(t, "origin", body)
 
-						conn = connect(t, p)
 						before := hits.Load()
-						resp, _ = exchange(t, conn, bufio.NewReader(conn), http.MethodConnect, connectTo(unlisted)...)
-						requireRefused(t, resp, before)
+						for _, unlisted := range allUnlisted {
+							conn = connect(t, p)
+							resp, _ = exchange(t, conn, bufio.NewReader(conn), http.MethodConnect, connectTo(unlisted)...)
+							requireRefused(t, resp, before)
+						}
 					})
 				}
 			}
@@ -177,8 +186,11 @@ func TestAllowedHosts(t *testing.T) {
 				_, port, err = net.SplitHostPort(addr)
 				require.NoError(t, err)
 				conn := connect(t, p)
-				resp, _ := exchange(t, conn, bufio.NewReader(conn), http.MethodGet, get(unlisted, unlisted))
-				require.Equal(t, http.StatusOK, resp.StatusCode)
+				br := bufio.NewReader(conn)
+				for _, unlisted := range allUnlisted {
+					resp, _ := exchange(t, conn, br, http.MethodGet, get(unlisted, listed))
+					require.Equal(t, http.StatusOK, resp.StatusCode, unlisted)
+				}
 			})
 			t.Run("empty list", func(t *testing.T) {
 				p, addr := start(t, []string{}, origin)
@@ -261,23 +273,41 @@ func startRawProxy(t *testing.T, answer string, keepOpen bool) (addr string, see
 
 const connectListed = "CONNECT listed.test:443 HTTP/1.1\r\nHost: listed.test:443\r\n\r\n"
 
+// TestUpstreamProxyRefusesTunnel checks that a refused CONNECT can't bring another request along. The proxy keeps its
+// connection open and, like many, doesn't expect a CONNECT to have a body, so it takes all that follows as a new request.
 func TestUpstreamProxyRefusesTunnel(t *testing.T) {
-	upstream, seen := startRawProxy(t, "HTTP/1.1 407 Proxy Authentication Required\r\n"+
-		"Proxy-Authenticate: Basic\r\nContent-Length: 7\r\n\r\nnot you", true)
-	conn := connect(t, newHTTPProxy(t, []string{"listed.test"}, upstream))
-	br := bufio.NewReader(conn)
-	_, err := io.WriteString(conn, connectListed)
-	require.NoError(t, err)
-	resp, body := readResponse(t, conn, br, &http.Request{Method: http.MethodConnect})
-	require.Equal(t, http.StatusProxyAuthRequired, resp.StatusCode)
-	require.Equal(t, "Basic", resp.Header.Get("Proxy-Authenticate"))
-	require.Equal(t, "not you", body)
+	const another = "GET http://unlisted.test/ HTTP/1.1\r\nHost: unlisted.test\r\n\r\n"
+	withBody := strings.TrimSuffix(connectListed, "\r\n") + "Content-Length: " + strconv.Itoa(len(another)) + "\r\n\r\n" + another
+	for name, parts := range map[string][]string{
+		"request after the answer":             {connectListed},
+		"request after the answer, two reads":  {connectListed[:3], connectListed[3:]},
+		"request as the body":                  {withBody},
+		"request as the body, two reads":       {withBody[:3], withBody[3:]},
+		"request right behind, without length": {connectListed + another},
+	} {
+		t.Run(name, func(t *testing.T) {
+			upstream, seen := startRawProxy(t, "HTTP/1.1 407 Proxy Authentication Required\r\n"+
+				"Proxy-Authenticate: Basic\r\nContent-Length: 7\r\n\r\nnot you", true)
+			conn := connect(t, newHTTPProxy(t, []string{"listed.test"}, upstream))
+			br := bufio.NewReader(conn)
+			for i, part := range parts {
+				if i > 0 {
+					time.Sleep(50 * time.Millisecond)
+				}
+				_, err := io.WriteString(conn, part)
+				require.NoError(t, err)
+			}
+			resp, body := readResponse(t, conn, br, &http.Request{Method: http.MethodConnect})
+			require.Equal(t, http.StatusProxyAuthRequired, resp.StatusCode)
+			require.Equal(t, "Basic", resp.Header.Get("Proxy-Authenticate"))
+			require.Equal(t, "not you", body)
 
-	// The proxy still reads from its connection. The next request must not get there.
-	_, _ = io.WriteString(conn, "GET http://unlisted.test/ HTTP/1.1\r\nHost: unlisted.test\r\n\r\n")
-	requireClosed(t, conn, br, promptly)
-	require.Equal(t, http.MethodConnect, <-seen)
-	require.Empty(t, seen)
+			_, _ = io.WriteString(conn, another)
+			requireClosed(t, conn, br, promptly)
+			require.Equal(t, http.MethodConnect, <-seen)
+			require.Never(t, func() bool { return len(seen) > 0 }, 100*time.Millisecond, 10*time.Millisecond)
+		})
+	}
 }
 
 func TestUpstreamProxyTunnelKeepsBytesSentWithTheAnswer(t *testing.T) {
@@ -289,6 +319,26 @@ func TestUpstreamProxyTunnelKeepsBytesSentWithTheAnswer(t *testing.T) {
 	sent, err := io.ReadAll(br)
 	require.NoError(t, err)
 	require.Equal(t, "hello", string(sent))
+}
+
+func TestUpstreamProxyDoesntGetThePluginsCredentials(t *testing.T) {
+	origin := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(origin.Close)
+	addr := origin.Listener.Addr().String()
+	seen := make(chan *http.Request, 1)
+	p, err := NewHTTPProxyPlugin(PluginContext{}, &v1.HTTPProxyPluginOptions{
+		HTTPUser: "x", HTTPPassword: "y",
+		UpstreamProxy: startUpstreamProxy(t, func(req *http.Request) { seen <- req }),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = p.Close() })
+	for method, target := range map[string]string{http.MethodConnect: addr, http.MethodGet: "http://" + addr + "/"} {
+		conn := connect(t, p)
+		exchange(t, conn, bufio.NewReader(conn), method,
+			method+" "+target+" HTTP/1.1\r\nHost: "+addr+"\r\nProxy-Authorization: Basic eDp5\r\n\r\n")
+		require.NotEmpty(t, seen, method)
+		require.NotContains(t, (<-seen).Header, "Proxy-Authorization", method)
+	}
 }
 
 func TestUpstreamProxyAnswerTimeout(t *testing.T) {

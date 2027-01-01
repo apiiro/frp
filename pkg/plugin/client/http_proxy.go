@@ -270,7 +270,8 @@ func (hp *HTTPProxy) connectViaUpstream(req *http.Request, client io.ReadWriteCl
 	libio.Join(remote, client)
 }
 
-// askUpstream sends a CONNECT to the upstream proxy and returns the connection and the proxy's answer.
+// askUpstream sends the upstream proxy a CONNECT for the same host and returns the connection and the proxy's answer. It
+// passes on nothing but the headers: a proxy would take a body as the next request.
 func (hp *HTTPProxy) askUpstream(req *http.Request) (net.Conn, *http.Response, error) {
 	conn, err := net.Dial("tcp", hp.opts.UpstreamProxy)
 	if err != nil {
@@ -278,11 +279,17 @@ func (hp *HTTPProxy) askUpstream(req *http.Request) (net.Conn, *http.Response, e
 	}
 	_ = conn.SetDeadline(time.Now().Add(upstreamAnswerTimeout))
 	bufRd := bufio.NewReader(conn)
-	req.Header.Del("Proxy-Authorization") // it was for this proxy
-	keepUserAgent(req)
+	connectReq := &http.Request{
+		Method: http.MethodConnect,
+		URL:    &url.URL{Host: req.URL.Host},
+		Host:   req.URL.Host,
+		Header: req.Header,
+	}
+	connectReq.Header.Del("Proxy-Authorization") // it was for this proxy
+	keepUserAgent(connectReq)
 	var res *http.Response
-	if err = req.Write(conn); err == nil {
-		res, err = http.ReadResponse(bufRd, req)
+	if err = connectReq.Write(conn); err == nil {
+		res, err = http.ReadResponse(bufRd, connectReq)
 	}
 	if err != nil {
 		conn.Close()
