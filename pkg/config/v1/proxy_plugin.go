@@ -105,6 +105,9 @@ type HTTP2HTTPSPluginOptions struct {
 	LocalAddr         string           `json:"localAddr,omitempty"`
 	HostHeaderRewrite string           `json:"hostHeaderRewrite,omitempty"`
 	RequestHeaders    HeaderOperations `json:"requestHeaders,omitempty"`
+	// AllowedHosts are the only hosts that a request's URL may name. "*.x" covers x and its subdomains. Nil allows every
+	// host, an empty list none, so this has no omitempty.
+	AllowedHosts []string `json:"allowedHosts"`
 }
 
 func (o *HTTP2HTTPSPluginOptions) Complete() {}
@@ -113,6 +116,11 @@ type HTTPProxyPluginOptions struct {
 	Type         string `json:"type,omitempty"`
 	HTTPUser     string `json:"httpUser,omitempty"`
 	HTTPPassword string `json:"httpPassword,omitempty"`
+	// AllowedHosts are the only hosts that a request's URL may name. "*.x" covers x and its subdomains. Nil allows every
+	// host, an empty list none, so this has no omitempty.
+	AllowedHosts []string `json:"allowedHosts"`
+	// UpstreamProxy is the host:port of an HTTP proxy that gets the requests instead of the hosts they name.
+	UpstreamProxy string `json:"upstreamProxy,omitempty"`
 }
 
 func (o *HTTPProxyPluginOptions) Complete() {}

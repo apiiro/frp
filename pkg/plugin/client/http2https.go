@@ -75,7 +75,13 @@ func NewHTTP2HTTPSPlugin(_ PluginContext, options v1.ClientPluginOptions) (Plugi
 	}
 
 	p.s = newDrainingServer(&http.Server{
-		Handler:           rp,
+		Handler: http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+			if !hostAllowed(opts.AllowedHosts, req.URL.Hostname()) {
+				refuseHost(rw, req)
+				return
+			}
+			rp.ServeHTTP(rw, req)
+		}),
 		ReadHeaderTimeout: 0,
 	}, NewProxyListener())
 

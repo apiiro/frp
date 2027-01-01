@@ -299,6 +299,10 @@ remotePort = 6004
 type = "http_proxy"
 httpUser = "abc"
 httpPassword = "abc"
+# Refuse a request whose URL names any other host. "*.x" covers x and its subdomains. http2https has this too.
+# allowedHosts = ["git.example.com", "*.internal.example.com"]
+# Send the requests to this HTTP proxy instead of to the hosts they name.
+# upstreamProxy = "127.0.0.1:3128"
 
 [[proxies]]
 name = "plugin_socks5"

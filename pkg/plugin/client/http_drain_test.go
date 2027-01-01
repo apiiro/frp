@@ -86,6 +86,19 @@ func httpPluginCases() []httpPluginCase {
 			proxyForm: true,
 		},
 		{
+			name: "http_proxy with an upstream proxy",
+			start: func(t *testing.T, h http.Handler) (Plugin, string) {
+				upstream := httptest.NewServer(h)
+				t.Cleanup(upstream.Close)
+				p, err := NewHTTPProxyPlugin(PluginContext{}, &v1.HTTPProxyPluginOptions{
+					UpstreamProxy: upstream.Listener.Addr().String(),
+				})
+				require.NoError(t, err)
+				return p, "http://example.test"
+			},
+			proxyForm: true,
+		},
+		{
 			name: "http2https",
 			start: func(t *testing.T, h http.Handler) (Plugin, string) {
 				upstream := httptest.NewTLSServer(h)
