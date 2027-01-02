@@ -23,6 +23,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -30,6 +31,7 @@ import (
 	libnet "github.com/fatedier/golib/net"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
+	"github.com/fatedier/frp/pkg/util/log"
 	netpkg "github.com/fatedier/frp/pkg/util/net"
 	"github.com/fatedier/frp/pkg/util/util"
 )
@@ -38,8 +40,14 @@ func init() {
 	Register(v1.PluginHTTPProxy, NewHTTPProxyPlugin)
 }
 
+// upstreamAnswerTimeout bounds the wait for the upstream proxy's answer to a CONNECT. A variable, so that tests can
+// shorten it.
+var upstreamAnswerTimeout = 2 * time.Minute
+
 type HTTPProxy struct {
 	opts *v1.HTTPProxyPluginOptions
+	// transport sends every request but CONNECT
+	transport http.RoundTripper
 
 	s *drainingServer
 }
@@ -47,7 +55,14 @@ type HTTPProxy struct {
 func NewHTTPProxyPlugin(_ PluginContext, options v1.ClientPluginOptions) (Plugin, error) {
 	opts := options.(*v1.HTTPProxyPluginOptions)
 	hp := &HTTPProxy{
-		opts: opts,
+		opts:      opts,
+		transport: http.DefaultTransport,
+	}
+	if opts.UpstreamProxy != "" {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.Proxy = http.ProxyURL(&url.URL{Scheme: "http", Host: opts.UpstreamProxy})
+		transport.DisableCompression = true // otherwise Go asks for gzip and unpacks it
+		hp.transport = transport
 	}
 
 	hp.s = newDrainingServer(&http.Server{
@@ -101,6 +116,10 @@ func (hp *HTTPProxy) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		rw.WriteHeader(http.StatusProxyAuthRequired)
 		return
 	}
+	if !hostAllowed(hp.opts.AllowedHosts, req.URL.Hostname()) {
+		refuseHost(rw, req)
+		return
+	}
 
 	if req.Method == http.MethodConnect {
 		// deprecated
@@ -113,8 +132,11 @@ func (hp *HTTPProxy) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 
 func (hp *HTTPProxy) HTTPHandler(rw http.ResponseWriter, req *http.Request) {
 	removeProxyHeaders(req)
+	if hp.opts.UpstreamProxy != "" {
+		keepUserAgent(req)
+	}
 
-	resp, err := http.DefaultTransport.RoundTrip(req)
+	resp, err := hp.transport.RoundTrip(req)
 	if err != nil {
 		http.Error(rw, err.Error(), http.StatusInternalServerError)
 		return
@@ -143,6 +165,11 @@ func (hp *HTTPProxy) ConnectHandler(rw http.ResponseWriter, req *http.Request) {
 	client, _, err := hj.Hijack()
 	if err != nil {
 		rw.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	if hp.opts.UpstreamProxy != "" {
+		hp.connectViaUpstream(req, client)
+		client.Close()
 		return
 	}
 
@@ -195,6 +222,15 @@ func (hp *HTTPProxy) handleConnectReq(req *http.Request, rwc io.ReadWriteCloser)
 		}
 		return
 	}
+	if !hostAllowed(hp.opts.AllowedHosts, req.URL.Hostname()) {
+		logRefusedHost(req)
+		_ = errorResponse(http.StatusForbidden, http.Header{refusedHostHeader: {"true"}}).Write(rwc)
+		return
+	}
+	if hp.opts.UpstreamProxy != "" {
+		hp.connectViaUpstream(req, rwc)
+		return
+	}
 
 	remote, err := net.Dial("tcp", req.URL.Host)
 	if err != nil {
@@ -210,6 +246,67 @@ func (hp *HTTPProxy) handleConnectReq(req *http.Request, rwc io.ReadWriteCloser)
 	_, _ = rwc.Write([]byte("HTTP/1.1 200 OK\r\n\r\n"))
 
 	libio.Join(remote, rwc)
+}
+
+// connectViaUpstream passes a CONNECT on to the upstream proxy. It joins the connections only once the proxy has opened
+// the tunnel: after a refusal the proxy may keep its connection open, and would take the client's next bytes as a new
+// request, for a host that nobody checked.
+func (hp *HTTPProxy) connectViaUpstream(req *http.Request, client io.ReadWriteCloser) {
+	remote, res, err := hp.askUpstream(req)
+	if err != nil {
+		log.Warnf("the upstream proxy didn't answer a CONNECT: %v", err)
+		_ = errorResponse(http.StatusBadGateway, nil).Write(client)
+		return
+	}
+	defer remote.Close()
+	if res.StatusCode/100 != 2 {
+		res.Close = true
+		_ = res.Write(client)
+		return
+	}
+	_ = remote.SetDeadline(time.Time{})
+	_, _ = client.Write([]byte("HTTP/1.1 200 OK\r\n\r\n"))
+
+	libio.Join(remote, client)
+}
+
+// askUpstream sends the upstream proxy a CONNECT for the same host and returns the connection and the proxy's answer. It
+// passes on nothing but the headers: a proxy would take a body as the next request.
+func (hp *HTTPProxy) askUpstream(req *http.Request) (net.Conn, *http.Response, error) {
+	conn, err := net.Dial("tcp", hp.opts.UpstreamProxy)
+	if err != nil {
+		return nil, nil, err
+	}
+	_ = conn.SetDeadline(time.Now().Add(upstreamAnswerTimeout))
+	bufRd := bufio.NewReader(conn)
+	connectReq := &http.Request{
+		Method: http.MethodConnect,
+		URL:    &url.URL{Host: req.URL.Host},
+		Host:   req.URL.Host,
+		Header: req.Header,
+	}
+	connectReq.Header.Del("Proxy-Authorization") // as removeProxyHeaders does for the other requests
+	keepUserAgent(connectReq)
+	var res *http.Response
+	if err = connectReq.Write(conn); err == nil {
+		res, err = http.ReadResponse(bufRd, connectReq)
+	}
+	if err != nil {
+		conn.Close()
+		return nil, nil, err
+	}
+	return netpkg.WrapReadWriteCloserToConn(libio.WrapReadWriteCloser(bufRd, conn, conn.Close), conn), res, nil
+}
+
+// keepUserAgent stops Go from adding its own User-Agent to a request that has none.
+func keepUserAgent(req *http.Request) {
+	if _, ok := req.Header["User-Agent"]; !ok {
+		req.Header.Set("User-Agent", "")
+	}
+}
+
+func errorResponse(status int, header http.Header) *http.Response {
+	return &http.Response{StatusCode: status, ProtoMajor: 1, ProtoMinor: 1, Header: header, Close: true}
 }
 
 func copyHeaders(dst, src http.Header) {

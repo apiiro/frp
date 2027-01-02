@@ -16,6 +16,7 @@ package v1
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -46,4 +47,22 @@ func TestUnmarshalTypedProxyConfig(t *testing.T) {
 
 	require.IsType(&TCPProxyConfig{}, proxyConfigs.Proxies[0].ProxyConfigurer)
 	require.IsType(&HTTPProxyConfig{}, proxyConfigs.Proxies[1].ProxyConfigurer)
+}
+
+// TestAllowedHostsInJSON checks that a missing list, which allows every host, and an empty one, which allows none, stay apart.
+func TestAllowedHostsInJSON(t *testing.T) {
+	for _, hosts := range [][]string{nil, {}, {"*.example.com"}} {
+		for _, options := range []ClientPluginOptions{
+			&HTTPProxyPluginOptions{Type: PluginHTTPProxy, AllowedHosts: hosts},
+			&HTTP2HTTPSPluginOptions{Type: PluginHTTP2HTTPS, AllowedHosts: hosts},
+		} {
+			content, err := json.Marshal(&TypedClientPluginOptions{ClientPluginOptions: options})
+			require.NoError(t, err)
+			require.Equal(t, hosts != nil, strings.Contains(string(content), "allowedHosts"), "%s", content)
+
+			var got TypedClientPluginOptions
+			require.NoError(t, json.Unmarshal(content, &got))
+			require.Equal(t, options, got.ClientPluginOptions)
+		}
+	}
 }
