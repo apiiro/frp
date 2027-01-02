@@ -32,6 +32,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
+	"github.com/fatedier/frp/pkg/config/v1/validation"
 )
 
 func TestHostAllowed(t *testing.T) {
@@ -48,6 +49,47 @@ func TestHostAllowed(t *testing.T) {
 	}
 	require.True(t, hostAllowed(nil, "other.test"))
 	require.False(t, hostAllowed([]string{}, "exact.test"))
+}
+
+// TestAllowedHostsValidation checks that validation accepts an entry only if it matches the host that it is meant for.
+func TestAllowedHostsValidation(t *testing.T) {
+	for _, tc := range []struct {
+		entry, host string
+		valid       bool
+	}{
+		{"git.example.com", "git.example.com", true},
+		{"GIT.Example.com", "git.example.com", true},
+		{"git_1.example.com", "git_1.example.com", true},
+		{"localhost", "localhost", true},
+		{"10.0.0.1", "10.0.0.1", true},
+		{"*.example.com", "git.example.com", true},
+		{"", "", false},
+		{"*", "git.example.com", false},
+		{"*.", "git.example.com", false},
+		{"git*.example.com", "git1.example.com", false},
+		{"*.*.example.com", "git.eu.example.com", false},
+		{".example.com", "git.example.com", false},
+		{"git.example.com.", "git.example.com", false},
+		{"git.example.com:443", "git.example.com", false},
+		{"https://git.example.com", "git.example.com", false},
+		{" git.example.com", "git.example.com", false},
+		{"g\u00eft.example.com", "g\u00eft.example.com", false},
+		{"::1", "::1", false},
+		{"[::1]", "::1", false},
+	} {
+		list := []string{"other.test", tc.entry}
+		require.Equal(t, tc.valid, hostAllowed(list, tc.host), "%q", tc.entry)
+		for _, options := range []v1.ClientPluginOptions{
+			&v1.HTTPProxyPluginOptions{AllowedHosts: list}, &v1.HTTP2HTTPSPluginOptions{AllowedHosts: list},
+		} {
+			err := validation.ValidateClientPluginOptions(options)
+			if tc.valid {
+				require.NoError(t, err)
+				continue
+			}
+			require.ErrorContains(t, err, strconv.Quote(tc.entry))
+		}
+	}
 }
 
 func newHTTPProxy(t *testing.T, allowed []string, upstreamProxy string) *HTTPProxy {
@@ -321,23 +363,26 @@ func TestUpstreamProxyTunnelKeepsBytesSentWithTheAnswer(t *testing.T) {
 	require.Equal(t, "hello", string(sent))
 }
 
-func TestUpstreamProxyDoesntGetThePluginsCredentials(t *testing.T) {
+func TestUpstreamProxyGetsNoCredentials(t *testing.T) {
 	origin := httptest.NewServer(http.NotFoundHandler())
 	t.Cleanup(origin.Close)
 	addr := origin.Listener.Addr().String()
 	seen := make(chan *http.Request, 1)
-	p, err := NewHTTPProxyPlugin(PluginContext{}, &v1.HTTPProxyPluginOptions{
-		HTTPUser: "x", HTTPPassword: "y",
-		UpstreamProxy: startUpstreamProxy(t, func(req *http.Request) { seen <- req }),
-	})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = p.Close() })
-	for method, target := range map[string]string{http.MethodConnect: addr, http.MethodGet: "http://" + addr + "/"} {
-		conn := connect(t, p)
-		exchange(t, conn, bufio.NewReader(conn), method,
-			method+" "+target+" HTTP/1.1\r\nHost: "+addr+"\r\nProxy-Authorization: Basic eDp5\r\n\r\n")
-		require.NotEmpty(t, seen, method)
-		require.NotContains(t, (<-seen).Header, "Proxy-Authorization", method)
+	upstream := startUpstreamProxy(t, func(req *http.Request) { seen <- req })
+	for name, opts := range map[string]*v1.HTTPProxyPluginOptions{
+		"plugin with credentials":    {UpstreamProxy: upstream, HTTPUser: "x", HTTPPassword: "y"},
+		"plugin without credentials": {UpstreamProxy: upstream},
+	} {
+		p, err := NewHTTPProxyPlugin(PluginContext{}, opts)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = p.Close() })
+		for method, target := range map[string]string{http.MethodConnect: addr, http.MethodGet: "http://" + addr + "/"} {
+			conn := connect(t, p)
+			exchange(t, conn, bufio.NewReader(conn), method,
+				method+" "+target+" HTTP/1.1\r\nHost: "+addr+"\r\nProxy-Authorization: Basic eDp5\r\n\r\n")
+			require.NotEmpty(t, seen, "%s, %s", name, method)
+			require.NotContains(t, (<-seen).Header, "Proxy-Authorization", "%s, %s", name, method)
+		}
 	}
 }
 

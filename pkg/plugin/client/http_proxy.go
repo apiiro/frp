@@ -285,7 +285,7 @@ func (hp *HTTPProxy) askUpstream(req *http.Request) (net.Conn, *http.Response, e
 		Host:   req.URL.Host,
 		Header: req.Header,
 	}
-	connectReq.Header.Del("Proxy-Authorization") // it was for this proxy
+	connectReq.Header.Del("Proxy-Authorization") // as removeProxyHeaders does for the other requests
 	keepUserAgent(connectReq)
 	var res *http.Response
 	if err = connectReq.Write(conn); err == nil {

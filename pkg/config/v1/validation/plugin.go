@@ -16,14 +16,23 @@ package validation
 
 import (
 	"errors"
+	"fmt"
+	"net"
+	"regexp"
+	"strconv"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 )
+
+// allowedHost matches the entries of an allowedHosts list that the host of a request can match.
+var allowedHost = regexp.MustCompile(`^(\*\.)?[0-9A-Za-z_-]+(\.[0-9A-Za-z_-]+)*$`)
 
 func ValidateClientPluginOptions(c v1.ClientPluginOptions) error {
 	switch v := c.(type) {
 	case *v1.HTTP2HTTPSPluginOptions:
 		return validateHTTP2HTTPSPluginOptions(v)
+	case *v1.HTTPProxyPluginOptions:
+		return validateHTTPProxyPluginOptions(v)
 	case *v1.HTTPS2HTTPPluginOptions:
 		return validateHTTPS2HTTPPluginOptions(v)
 	case *v1.HTTPS2HTTPSPluginOptions:
@@ -38,11 +47,37 @@ func ValidateClientPluginOptions(c v1.ClientPluginOptions) error {
 	return nil
 }
 
-func validateHTTP2HTTPSPluginOptions(_c *v1.HTTP2HTTPSPluginOptions) error {
+func validateHTTP2HTTPSPluginOptions(c *v1.HTTP2HTTPSPluginOptions) error {
 	// yoels - allow no localAddr override
 	// if c.LocalAddr == "" {
 	// 	return errors.New("localAddr is required")
 	// }
+	if c.LocalAddr != "" && c.AllowedHosts != nil {
+		return errors.New("allowedHosts can't be used with localAddr, which gets every request")
+	}
+	return validateAllowedHosts(c.AllowedHosts)
+}
+
+func validateHTTPProxyPluginOptions(c *v1.HTTPProxyPluginOptions) error {
+	if c.UpstreamProxy != "" {
+		_, port, err := net.SplitHostPort(c.UpstreamProxy)
+		if err == nil {
+			_, err = strconv.ParseUint(port, 10, 16)
+		}
+		if err != nil {
+			// The value stays out of the error: it may be a URL with a password.
+			return errors.New("upstreamProxy must be host:port")
+		}
+	}
+	return validateAllowedHosts(c.AllowedHosts)
+}
+
+func validateAllowedHosts(hosts []string) error {
+	for _, host := range hosts {
+		if !allowedHost.MatchString(host) {
+			return fmt.Errorf("allowedHosts: %q must be a name, an IPv4 address, or \"*.\" and a name", host)
+		}
+	}
 	return nil
 }
 

@@ -299,9 +299,10 @@ remotePort = 6004
 type = "http_proxy"
 httpUser = "abc"
 httpPassword = "abc"
-# Refuse a request whose URL names any other host. "*.x" covers x and its subdomains. http2https has this too.
+# Refuse a request whose URL names any other host. "*.x" covers x and its subdomains. http2https has this too, but not
+# together with localAddr.
 # allowedHosts = ["git.example.com", "*.internal.example.com"]
-# Send the requests to this HTTP proxy instead of to the hosts they name.
+# Send the requests to this HTTP proxy instead of to the hosts they name. It can't be one that asks for credentials.
 # upstreamProxy = "127.0.0.1:3128"
 
 [[proxies]]
